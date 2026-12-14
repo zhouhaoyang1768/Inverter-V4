@@ -91,11 +91,11 @@ void get_svpwm_time(float voltage_angle, float modulation, struct svpwm_time* ou
 	out->off_time = 1 - out->time1 - out->time2;
 }
 
-int dtc(double dt, float rotor_angle, float modulation, float target_frequency)
+int dtc(double dt, float rotor_angle, int torque_direction, float modulation, float target_frequency)
 {
 	const static double conv = pi / 180.0f;
 
-	const double max_torque = 120;
+	const double max_torque = 20;
 	static char was_off = 1;
 	static double pulse_duration = 0;
     static int torque_op = 0;
@@ -122,6 +122,11 @@ int dtc(double dt, float rotor_angle, float modulation, float target_frequency)
     int rotor_sector;
     int voltage_vector;
 
+#define logging 1
+#define log_length 1000
+    static float log[log_length][3];
+    static int log_index = 0;
+
 
     get_current(current);
     ial = current[0] - cos60 * (current[1] + current[2]);
@@ -130,7 +135,7 @@ int dtc(double dt, float rotor_angle, float modulation, float target_frequency)
     flux_al = Ls * ial + rotor_flux * arm_cos_f32(rotor_angle * conv);
     flux_be = Ls * ibe + rotor_flux * arm_sin_f32(rotor_angle * conv);
 
-    torque = 1.5 * (flux_al * ibe - flux_be * ial);
+    torque = 1.5 * (flux_al * ibe - flux_be * ial) * torque_direction;
 //    HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, (int)(current[0] / 40 * 2000) + 2000);
 
     if (torque < target_torque - torque_tolerance)
@@ -149,8 +154,9 @@ int dtc(double dt, float rotor_angle, float modulation, float target_frequency)
 
     if (torque_op == 1)
     {
-    	voltage_vector = rotor_sector + 2;
+    	voltage_vector = rotor_sector + torque_direction;
     	if (voltage_vector > 6) voltage_vector -= 6;
+    	if (voltage_vector < 1) voltage_vector += 6;
     }
     else
     {
@@ -177,5 +183,12 @@ int dtc(double dt, float rotor_angle, float modulation, float target_frequency)
     	pulse_duration = 0;
     }
     was_off = (voltage_vector == 0 || voltage_vector == 7);
+
+    if(logging)
+    {
+    	log[log_index][0] = torque;
+    	log[log_index][1] = target_torque;
+    	++log_index;
+    }
     return voltage_vector;
 }

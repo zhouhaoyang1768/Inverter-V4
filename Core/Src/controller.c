@@ -5,6 +5,7 @@
 #include "math.h"
 #include "svpwm.h"
 #include "angles.h"
+#include "current_sensing.h"
 #include "rotor_position_sensing.h"
 
 #define _ 0
@@ -20,11 +21,6 @@
 #define MODE_SYNC_CHMPWM 8
 #define MODE_SYNC_CHMPWM_1F 9
 
-
-#define ACCL_OFF '0'
-#define ACCL_ACCL '1'
-#define ACCL_KEEP '2'
-#define ACCL_DECL '3'
 
 #define pi ((float)3.1415926535897932384626433)
 
@@ -58,6 +54,20 @@ struct modulation_properties
 static const struct modulation_properties modulation_off = {MODE_OFF};
 
 
+
+// time lapsed
+double dt;
+float time_between_sectors;
+
+// Settings
+static char enable_regenerative_braking = 0;
+static char allow_direction_switching_while_powered_on = 0;
+static float rotor_speed_threshold_for_regenerative_braking = 5.0f;
+
+// Remote Control Input
+float control_power_index;
+int control_direction; // 1 for counterclockwise, -1 for clockwise
+
 // position, velocity, acceleration
 float rotor_acceleration;	// Hz/s
 float rotor_speed;			// Hz
@@ -67,20 +77,47 @@ int previous_rotor_sector;
 float previous_rotor_speed;
 float previous_rotor_angle;
 
-float time_between_sectors;
 
-// controls
+// Configuration for current modulation method
 struct modulation_properties const *current_modulation_props;
-char accelerate;
 float target_modulation;
 float modulation;
+int accelerate_direction;
 
 // triangle wave for asynchronous mode
 float async_pulses;
 float trig_wave_angle;
 
-// time lapsed
-double dt;
+
+void controller_initialize()
+{
+	dt = 0;
+
+	// Remote Control Input
+	control_power_index = -1;
+	control_direction = 1;
+
+	// Configuration for current modulation method
+	current_modulation_props = &modulation_off;
+	target_modulation = 0.0f;
+	modulation = 0.0f;
+	accelerate_direction = 1;
+
+	// Fields related to async modulation
+	trig_wave_angle = 0.0f;
+	async_pulses = 1;
+
+	// Fields related to rotor position sensing
+	previous_rotor_sector = get_rotor_sector();
+	previous_rotor_angle = (previous_rotor_sector - 1) * 60.0;
+	previous_rotor_speed = 0;
+
+	rotor_angle = previous_rotor_angle;
+	rotor_speed = 0.0f;
+	rotor_acceleration = 0;
+
+	time_between_sectors = 0.00001;
+}
 
 
 
@@ -113,26 +150,35 @@ static const struct modulation_properties modulation_list_decelerate[] = {
 
 /**/
 
-#define accl_speed 3.5f;
-#define decl_speed -3.5f;
 float get_target_modulation() {
-	float target = .5 * rotor_speed/100.0;
+	float max = 0.5 * abs_f32(control_power_index);
+	float target = abs_f32(control_power_index * rotor_speed);
+
 	if (target < 0.02) target = 0.02;
-	// if (target > 0.1) target = 0.1;
+	if (target > max) target = max;
+	if (target > 0.3) target = 0.3;
 	return target;
 }
 static const struct modulation_properties modulation_list_accelerate[] = {
 //   Mode               Freq(L)   Freq(H) Pulses(L) Pulese(H) Random
-	{MODE_ASYNC_SVPWM,    0.0f,     35.0f,     1000},
-	{MODE_SYNC_SVPWM,    35.0f,     60.0f,       15},
-	{MODE_SYNC_SVPWM,    60.0f,   1100.0f,        9}
+	{MODE_ASYNC_SVPWM,    0.0f,     10.0f,     1000},
+	{MODE_ASYNC_SVPWM,   10.0f,     60.0f,      720},
+	{MODE_ASYNC_SVPWM,   60.0f,     90.0f,      550},
+	{MODE_ASYNC_SVPWM,   90.0f,    120.0f,      750},
+	{MODE_ASYNC_SVPWM,  120.0f,   1135.0f,     1000},
+	//{MODE_SYNC_SVPWM,    35.0f,     60.0f,       15},
+	//{MODE_SYNC_SVPWM,    60.0f,   1100.0f,        9}
 
 };
 static const struct modulation_properties modulation_list_decelerate[] = {
 //   Mode               Freq(L)   Freq(H) Pulses(L) Pulese(H) Random
-	{MODE_ASYNC_SVPWM,    0.0f,    35.0f,     1000},
-	{MODE_SYNC_SVPWM,    35.0f,    60.0f,       15},
-	{MODE_SYNC_SVPWM,    60.0f,  1100.0f,        9}
+	{MODE_ASYNC_SVPWM,    0.0f,     30.0f,      300},
+	{MODE_ASYNC_SVPWM,   30.0f,     60.0f,      400},
+	{MODE_ASYNC_SVPWM,   60.0f,     90.0f,      550},
+	{MODE_ASYNC_SVPWM,   90.0f,    120.0f,      750},
+	{MODE_ASYNC_SVPWM,  120.0f,   1135.0f,     1000},
+	//{MODE_SYNC_SVPWM,    35.0f,    60.0f,       15},
+	//{MODE_SYNC_SVPWM,    60.0f,  1100.0f,        9}
 };
 /**/
 /**
@@ -178,46 +224,11 @@ static const uint8_t decelerate_list_length = sizeof(modulation_list_decelerate)
 
 
 
-
-void controller_initialize()
-{
-	// The current modulation type
-	current_modulation_props = &modulation_off;
-
-	// Fields related to PWM modulation index
-	target_modulation = 0.0f;
-	modulation = 0.0f;
-
-	// Fields related to async modulation
-	trig_wave_angle = 0.0f;
-	async_pulses = 1;
-
-	// Fields related to the Remote Controller
-	accelerate = ACCL_OFF;
-
-	// Fields related to rotor position sensing
-	previous_rotor_sector = get_rotor_sector();
-	previous_rotor_angle = (previous_rotor_sector - 1) * 60.0;
-	previous_rotor_speed = 0;
-
-	rotor_angle = previous_rotor_angle;
-	rotor_speed = 0.0f;
-	rotor_acceleration = 0;
-
-	time_between_sectors = 0;
-}
+/////////////////////////////////////////  Tick  //////////////////////////////////////
 
 void modulate()
 {
 	float _modulation = modulation;
-	HAL_GPIO_WritePin(GPIOE, GPIO_PIN_0, GPIO_PIN_SET);
-	if (current_modulation_props->modulation_low != 0 || current_modulation_props->modulation_high != 0) {
-		_modulation = map(current_modulation_props->frequency_low_bound,
-						current_modulation_props->frequency_high_bound,
-						rotor_speed,
-						current_modulation_props->modulation_low,
-						current_modulation_props->modulation_high);
-	}
 	switch(current_modulation_props->modulation_type)
 	{
 		case MODE_OFF:
@@ -259,12 +270,147 @@ void modulate()
 	}
 }
 
+inline static void update_accelerate_direction()
+{
+	if (control_power_index >= 0)
+	{	// Accelerating
+		accelerate_direction = control_direction;
+	}
+	else
+	{	// Regenerative braking
+		accelerate_direction = (rotor_speed >= 0) ? -1 : 1;
+	}
+}
+
+inline static void update_rotor(double dt)
+{
+	int detected_rotor_direction;
+	int detected_rotor_sector;
+	float detected_rotor_angle;
+	float detected_rotor_speed;
+	float detected_rotor_acceleration;
+	float inv_sector_dt;
+	float sector_angle_lower_bound;
+	float sector_angle_upper_bound;
+
+	const float sector_tolerance = 5.0f;
+
+#define calibrating 0
+#define calibration_points 60
+
+	static float calibration_result[calibration_points][2] = {};
+	static float calibration_time = 0;
+	static float calibration_angle = 0;
+
+#define logging 1
+#define log_length 1000
+	static float log[log_length][3] = {};
+	static float log_time = 0;
+	static int log_index = 0;
+
+	double current[3];
+
+	// First do an update anyway
+	rotor_speed += rotor_acceleration * dt;
+	rotor_angle += rotor_speed * 360.0f * dt;
+	if (rotor_angle >= 360) rotor_angle -= 360;
+	else if (rotor_angle < 0) rotor_angle += 360;
+
+
+	//
+	log_time += dt;
+	time_between_sectors += dt;
+	detected_rotor_sector = get_rotor_sector();
+
+	// If the rotor switched from one sector to another sector,
+	// we update the position, speed, and acceleration of the rotor
+	if (detected_rotor_sector != previous_rotor_sector) {
+		if (time_between_sectors == 0) time_between_sectors = 0.00000001;
+		// Calculate
+		inv_sector_dt = 1.0f / time_between_sectors;
+
+		detected_rotor_direction = get_rotor_direction(detected_rotor_sector, previous_rotor_sector);
+		detected_rotor_angle = get_rotor_angle(detected_rotor_sector, previous_rotor_sector);
+		detected_rotor_speed = inv_sector_dt * get_rotor_displacement(detected_rotor_direction, detected_rotor_angle, previous_rotor_angle);
+		detected_rotor_acceleration = inv_sector_dt * (detected_rotor_speed - previous_rotor_speed);
+
+		// Update
+		previous_rotor_sector = detected_rotor_sector;
+		previous_rotor_angle = detected_rotor_angle;
+		previous_rotor_speed = detected_rotor_speed;
+
+		rotor_angle = detected_rotor_angle;
+		rotor_speed = detected_rotor_speed;
+		rotor_acceleration = detected_rotor_acceleration;
+
+		time_between_sectors = 0;
+
+		if (logging)
+		{
+			if (log_index >= log_length) return;
+
+			get_current(current);
+			log[log_index][0] = current[0];
+			log[log_index][1] = current[1];
+			log[log_index][2] = current[2];
+			++log_index;
+		}
+	}
+	else
+	{
+		get_sector_boundry_angles(detected_rotor_sector, &sector_angle_lower_bound, &sector_angle_upper_bound);
+
+		// Check if our simulated rotor is within the current detected sector
+		if ((sector_angle_lower_bound < rotor_angle - sector_tolerance && rotor_angle + sector_tolerance < sector_angle_upper_bound)
+			|| (sector_angle_lower_bound < rotor_angle - sector_tolerance - 360 && rotor_angle + sector_tolerance - 360 < sector_angle_upper_bound))
+		{
+			// Simulated rotor is within the detected sector, nothing to do.
+		}
+		else
+		{
+			if (time_between_sectors == 0) time_between_sectors = 0.00000001;
+
+			// Calculate rotor angle. Assume the rotor is at the middle of the sector
+			inv_sector_dt = 1.0f / time_between_sectors;
+
+			detected_rotor_angle = (sector_angle_lower_bound + sector_angle_upper_bound) * 0.5;
+			detected_rotor_speed = inv_sector_dt * get_rotor_displacement((previous_rotor_speed >= 0 ? 1 : -1), detected_rotor_angle, previous_rotor_angle);
+			detected_rotor_acceleration = inv_sector_dt * (detected_rotor_speed - previous_rotor_speed);
+
+			// Update
+			rotor_angle = detected_rotor_angle;
+			rotor_speed = detected_rotor_speed;
+			rotor_acceleration = detected_rotor_acceleration;
+
+			if (rotor_angle < 0) rotor_angle += 360;
+			if (360 <= rotor_angle) rotor_angle -= 360;
+		}
+	}
+
+	if (calibrating)
+	{
+		rotor_speed = 0;
+		rotor_acceleration = 0;
+
+		calibration_time += dt;
+		calibration_angle = 360.0 / calibration_points * ((int)calibration_time);
+
+		if (((int)calibration_time) > calibration_points) return;
+
+		if (calibration_time - (int)calibration_time > 0.8
+		&&  calibration_time - (int)calibration_time < 0.9)
+		{
+			calibration_result[(int)calibration_time][0] = calibration_angle;
+			calibration_result[(int)calibration_time][1] = get_hall_output();
+		}
+
+		rotor_angle = calibration_angle;
+	}
+}
+
 inline static void choose_modulation_mode()
 {
-	uint8_t i;
-	static int previous_sector = 8;
-	int sector;
-	char mode = accelerate;
+	uint16_t i;
 	const struct modulation_properties* modulation_list;
 	int list_length;
 
@@ -274,38 +420,21 @@ inline static void choose_modulation_mode()
 		return;
 	}
 
-	sector = (int)(rotor_angle / 60);
-	if (sector == previous_sector) return;
-	else previous_sector = sector;
-
-	switch(mode)
+	if (control_power_index > 0)
 	{
-		case ACCL_ACCL:
-			modulation_list = modulation_list_accelerate;
-			list_length = accelerate_list_length;
-			break;
-		case ACCL_DECL:
-			modulation_list = modulation_list_decelerate;
-			list_length = decelerate_list_length;
-			break;
-		case ACCL_KEEP:
-			modulation_list = modulation_list_decelerate;
-			list_length = decelerate_list_length;
-			break;
-		case ACCL_OFF:
-			modulation_list = modulation_list_decelerate;
-			list_length = decelerate_list_length;
-			break;
-		default:
-			modulation_list = modulation_list_decelerate;
-			list_length = decelerate_list_length;
-			break;
+		modulation_list = modulation_list_accelerate;
+		list_length = accelerate_list_length;
+	}
+	else
+	{
+		modulation_list = modulation_list_decelerate;
+		list_length = decelerate_list_length;
 	}
 
 	for(i = 0; i < list_length; ++i)
 	{
-		if (rotor_speed >= modulation_list[i].frequency_low_bound &&
-			rotor_speed <  modulation_list[i].frequency_high_bound)
+		if (abs_f32(rotor_speed) >= modulation_list[i].frequency_low_bound &&
+			abs_f32(rotor_speed) <  modulation_list[i].frequency_high_bound)
 		{
 			current_modulation_props = &modulation_list[i];
 			break;
@@ -316,154 +445,129 @@ inline static void choose_modulation_mode()
 
 inline static void update_target_modulation(double dt)
 {
-	if (accelerate == ACCL_OFF) {
+	if (control_power_index == 0)
+	{	// Turn off power when power is off
 		target_modulation = 0;
-	} else {
+	}
+	else if (control_power_index < 0.0f && abs_f32(rotor_speed) < rotor_speed_threshold_for_regenerative_braking)
+	{	// When rotor speed is too low, turn off regenerative braking
+		target_modulation = 0;
+	}
+	else if (control_power_index < 0.0f && rotor_speed * control_direction <= 0)
+	{	// turn off inverter if rotor is rotating in the opposite direction of the remote control
+		target_modulation = 0;
+	}
+	else
+	{
 		target_modulation = get_target_modulation();
 	}
 
 	if (modulation < target_modulation)
 	{
-		modulation += dt * 2;
+		modulation += dt * 3;
 		if (modulation > target_modulation) modulation = target_modulation;
 	}
-	if (modulation > target_modulation)
+	else if (modulation > target_modulation)
 	{
-		modulation -= dt * 2;
+		modulation -= dt * 3;
 		if (modulation < target_modulation) modulation = target_modulation;
 	}
 }
 
-inline static void update_rotor(double dt)
+inline static void get_remote_control()
 {
-	float rotor_stats[3];
-	int detected_rotor_direction;
-	int detected_rotor_sector;
-	float detected_rotor_angle;
-	float detected_rotor_speed;
-	float detected_rotor_acceleration;
-	float inv_sector_dt;
-	float sector_angle_lower_bound;
-	float sector_angle_upper_bound;
-	float sector_tolerance = 5.0f;
+	uint32_t input_reading;
+	int32_t power;
 
+	// Read from remote controller
+	// Bits		 6		 5		 4		 3		 2		 1		 0
+	// Pin		E2		E1		E0		B9		B8		B7		B6
 
-	// First do an update anyway
-	rotor_speed += rotor_acceleration * dt;
-	if (rotor_speed < .2) rotor_speed = 0.2;
+	input_reading = ((GPIOB->IDR >> 6) & 0b1111) | ((GPIOE->IDR & 0b111) << 4);
 
-	rotor_angle += rotor_speed * 360.0f * dt;
-	if (rotor_angle >= 360) rotor_angle -= 360;
+	if (input_reading == 0b1111111)
+	{
+		control_power_index = 0;
+		return;
+	}
 
-	//
-	time_between_sectors += dt;
-	detected_rotor_sector = get_rotor_sector();
+	if (allow_direction_switching_while_powered_on || modulation <= 0.01)
+	{
+		control_direction = (input_reading & 0b1000000) ? 1 : -1;
+	}
+	power = input_reading & 0b1111;
 
-	// If the rotor switched from one sector to another sector,
-	// we update the position, speed, and acceleration of the rotor
-	if (detected_rotor_sector != previous_rotor_sector) {
-		// Calculate
-		inv_sector_dt = 1.0f / time_between_sectors;
-
-		detected_rotor_direction = get_rotor_direction(detected_rotor_sector, previous_rotor_sector);
-		detected_rotor_angle = get_rotor_angle(detected_rotor_sector, previous_rotor_sector);
-		detected_rotor_speed = inv_sector_dt * get_rotor_displacement(detected_rotor_direction, detected_rotor_angle, previous_rotor_angle);
-		detected_rotor_acceleration = inv_sector_dt * (detected_rotor_speed - previous_rotor_speed);
-
-		// Update
-		previous_rotor_angle = detected_rotor_angle;
-		previous_rotor_speed = detected_rotor_speed;
-
-		rotor_angle = detected_rotor_angle;
-		rotor_speed = detected_rotor_speed;
-		rotor_acceleration = detected_rotor_acceleration;
-
-		time_between_sectors = 0;
+	// Max: 0b1111, Min: 0b0000
+	if (power >= 0b1000)
+	{	// Accelerate
+		control_power_index = map((float)0b1000, (float)0b1111, (float)power, 0.0f, 1.0f);
 	}
 	else
-	{
-		// Check if our simulated rotor is within the current detected sector
-		get_sector_boundry_angles(detected_rotor_sector, &sector_angle_lower_bound, &sector_angle_upper_bound);
-		if ((sector_angle_lower_bound < rotor_angle - sector_tolerance && rotor_angle + sector_tolerance < sector_angle_upper_bound)
-			|| (sector_angle_lower_bound < rotor_angle - sector_tolerance - 360 && rotor_angle + sector_tolerance - 360 < sector_angle_upper_bound))
+	{	// Regenerative braking
+		if (enable_regenerative_braking)
 		{
-			// Simulated rotor is within the detected sector, nothing to do.
+			control_power_index = map((float)0b0000, (float)0b1000, (float)power, -1.0f, 0.0f);
 		}
 		else
 		{
-			rotor_angle = (sector_angle_lower_bound + sector_angle_upper_bound) * 0.5;
-
-			if (rotor_angle < 0) rotor_angle += 360;
-			if (360 <= rotor_angle) rotor_angle -= 360;
+			control_power_index = 0;
 		}
 	}
-
-
-
-//	rotor_angle = 0;
-//	rotor_speed = 0;
-//	rotor_acceleration = 0;
-}
-
-void update_accelerate(double dt)
-{
-	uint32_t input_reading;
-	char direction = 1;
-	int32_t power;
-
-	static double time = 0;
-	time += dt;
-
-	input_reading = (GPIOG->IDR >> 2) & 0b1111111;
-
-	direction = (input_reading & 0b1000000) ? 1 : 0;
-	power = input_reading & 0b1111;
-
-	if (power > 0b1000) {
-		accelerate = ACCL_ACCL;
-		rotor_acceleration = accl_speed;
-	}
-	else {
-		accelerate = ACCL_DECL;
-		rotor_acceleration = decl_speed;
-	}
-
-	/*
-	if (time < 1) {
-		rotor_acceleration = 0;
-		accelerate = ACCL_KEEP;
-	}
-	else if (time < 17) {
-		accelerate = ACCL_ACCL;
-		rotor_acceleration = accl_speed;
-	}
-	else if (time < 19) {
-		accelerate = ACCL_KEEP;
-		rotor_acceleration = 0;
-	}
-	else {
-		accelerate = ACCL_DECL;
-		rotor_acceleration = decl_speed;
-	}
-	*/
 }
 
 void update_stats(double _dt)
 {
 	dt = _dt;
+	reset_adc();
+	begin_adc();
+
+	get_remote_control();
 	update_rotor(dt);
-	choose_modulation_mode();
+
 	update_target_modulation(dt);
-	update_accelerate(dt);
+	choose_modulation_mode();
+	update_accelerate_direction();
+
+	save_adc_result();
 }
 
 
-const float svpwm_voltage_angle_offset = 0;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+///////////////////////////////  FOC  ////////////////////////////////////
+float voltage_angle_offset = 90.0f;
 
 void modulation_async_svpwm(double dt) {
 	const static float d = 1.0/360.0;
 
-	float voltage_angle = rotor_angle + svpwm_voltage_angle_offset; //150
+	float voltage_angle; //150
 	float carrier_angle = trig_wave_angle * d;
 	int vector;
 	float temp;
@@ -471,22 +575,27 @@ void modulation_async_svpwm(double dt) {
 	static float zones[7];
 	static struct svpwm_time svpwm_times;
 
+	// Update voltage angle
+	voltage_angle = rotor_angle + accelerate_direction * voltage_angle_offset;
+
+	if (voltage_angle >= 360) voltage_angle -= 360;
+	else if (voltage_angle < 0) voltage_angle += 360;
+
 	// Update async pulse
 	async_pulses = current_modulation_props->pulses_low;
-	if (current_modulation_props->modulation_type == MODE_ASYNC_SVPWM) {
-		if (current_modulation_props->pulses_high == 0) {
-			async_pulses = current_modulation_props->pulses_low;
-		} else {
-			async_pulses = map(current_modulation_props->frequency_low_bound,
-							   current_modulation_props->frequency_high_bound,
-							   rotor_speed,
-							   current_modulation_props->pulses_low,
-							   current_modulation_props->pulses_high);
-		}
-
-		if (current_modulation_props->random > 0)
-			async_pulses = async_pulses + rand(current_modulation_props->random);
+	if (current_modulation_props->pulses_high == 0) {
+		async_pulses = current_modulation_props->pulses_low;
+	} else {
+		async_pulses = map(current_modulation_props->frequency_low_bound,
+						   current_modulation_props->frequency_high_bound,
+						   abs_f32(rotor_speed),
+						   current_modulation_props->pulses_low,
+						   current_modulation_props->pulses_high);
 	}
+
+	if (current_modulation_props->random > 0)
+		async_pulses = async_pulses + my_rand(current_modulation_props->random);
+
 	trig_wave_angle += async_pulses * 360.0 * dt;
 	if (trig_wave_angle >= 360) {
 		trig_wave_angle -= 360;
@@ -528,14 +637,21 @@ void modulation_sync_svpwm(float _modulation, int pulses) {
 
 	const static float d = 1.0/360.0;
 
-	float voltage_angle = rotor_angle + svpwm_voltage_angle_offset;
-	float carrier_angle = voltage_angle * pulses * d;
+	float voltage_angle;
+	float carrier_angle;
 	int vector;
 	float temp;
 	int temp2;
 	float zones[7];
 	static struct svpwm_time svpwm_times;
 
+	// Update voltage angle
+	voltage_angle = rotor_angle + accelerate_direction * 90.0f;
+
+	if (voltage_angle >= 360) voltage_angle -= 360;
+	else if (voltage_angle < 0) voltage_angle += 360;
+
+	carrier_angle = voltage_angle * pulses * d;
 	carrier_angle -= (int)carrier_angle;
 
 
@@ -575,7 +691,8 @@ void modulation_sync_svpwm(float _modulation, int pulses) {
 void modulation_dtc(float _modulation, float pulses)
 {
 	int voltage_vector;
-	voltage_vector = dtc(dt, rotor_angle, _modulation / rotor_speed * 100.0, current_modulation_props->pulses_low);
+
+	voltage_vector = dtc(dt, rotor_angle, accelerate_direction, _modulation / abs_f32(rotor_speed) * 100.0, pulses);
 	apply_voltage_vector(voltage_vector);
 }
 
@@ -621,7 +738,35 @@ void modulation_square()
 
 
 
-///////////////////////////        Angle based
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+///////////////////////////        Wave/Angle based         /////////////////////////////
 
 float angle_offset = 0;
 
@@ -634,13 +779,13 @@ void modulation_async_svpwm_thi() {
 	} else {
 		async_pulses = map(current_modulation_props->frequency_low_bound,
 						   current_modulation_props->frequency_high_bound,
-						   rotor_speed,
+						   abs_f32(rotor_speed),
 						   current_modulation_props->pulses_low,
 						   current_modulation_props->pulses_high);
 	}
 
 	if (current_modulation_props->random > 0)
-		async_pulses = async_pulses + rand(current_modulation_props->random);
+		async_pulses = async_pulses + my_rand(current_modulation_props->random);
 	trig_wave_angle += async_pulses * 360.0 * dt;
 	if (trig_wave_angle >= 360) {
 		trig_wave_angle -= 360;

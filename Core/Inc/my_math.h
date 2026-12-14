@@ -12,7 +12,17 @@ float intermediate_60_wave(float angle, int alphas);
 float map(float lo_1, float hi_1, float x, float lo_2, float hi_2);
 float mod(float a, float b);
 
-int rand(int bound);
+int my_rand(int bound);
+
+inline static double abs_f64(double n)
+{
+	return (n >= 0 ? n : -n);
+}
+
+inline static float abs_f32(float n)
+{
+	return (n >= 0 ? n : -n);
+}
 
 
 #endif /* INC_MY_MATH_H_ */

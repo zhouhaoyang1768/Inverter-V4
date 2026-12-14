@@ -320,7 +320,7 @@ float mod(float a, float b) {
 	return a;
 }
 
-int rand(int bound)
+int my_rand(int bound)
 {
 	static long seed = 115249;
 	long next_seed;

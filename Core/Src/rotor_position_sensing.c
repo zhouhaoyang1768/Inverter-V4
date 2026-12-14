@@ -15,14 +15,14 @@ int previous_sector;
 int get_rotor_sector()
 {
 	char U, V, W;
-	const static char sector[] = {		// W V U
+	const static char sector[] = {		// sum // W V U
 									0,
-									5,	// 0 0 1
-									1,	// 0 1 0
-									6,	// 0 1 1
-									3,	// 1 0 0
-									4,	// 1 0 1
-									2,	// 1 1 0
+									3,	//  1  // 0 0 1
+									5,	//  2  // 0 1 0
+									4,	//  3  // 0 1 1
+									1,	//  4  // 1 0 0
+									2,	//  5  // 1 0 1
+									6	//  6  // 1 1 0
 	};
 
 	U = (GPIOA->IDR & GPIO_PIN_1) != 0;
@@ -31,6 +31,18 @@ int get_rotor_sector()
 
 	int sum = U + (V << 1) + (W << 2);
 	return sector[sum];
+}
+
+int get_hall_output()
+{
+	char U, V, W;
+
+	U = (GPIOA->IDR & GPIO_PIN_1) != 0;
+	V = (GPIOA->IDR & GPIO_PIN_2) != 0;
+	W = (GPIOA->IDR & GPIO_PIN_3) != 0;
+
+	int sum = U + (V << 1) + (W << 2);
+	return sum;
 }
 
 float get_rotor_angle(char sector1, char sector2)
@@ -49,7 +61,7 @@ float get_rotor_angle(char sector1, char sector2)
 	return angles[(unsigned int)sector1][(unsigned int)sector2];
 }
 // 1 for counter-clockwise, -1 for clockwise
-int get_rotor_direction(char sector1, char sector2)
+int get_rotor_direction(char to, char from)
 {
 	const static int directions[7][7] = {
 		// To     1  2  3  4  5  6
@@ -62,12 +74,12 @@ int get_rotor_direction(char sector1, char sector2)
 			{  0, 1, 0, 0, 0,-1, 0}, // 6
 
 	};
-	return directions[(unsigned int)sector1][(unsigned int)sector2];
+	return directions[(unsigned int)from][(unsigned int)to];
 }
 
 void get_sector_boundry_angles(int sector, float* lower, float* upper)
 {
-	//			                     Sector    1       2       3       4       5       6
+	//			                  Sector       1       2       3       4       5       6
 	const static float lowers[7] = { 0.0f, -30.0f,  30.0f,  90.0f, 150.0f, 210.0f, 270.0f};
 	const static float uppers[7] = { 0.0f,  30.0f,  90.0f, 150.0f, 210.0f, 270.0f, 330.0f};
 
@@ -77,15 +89,12 @@ void get_sector_boundry_angles(int sector, float* lower, float* upper)
 
 float get_rotor_displacement(int direction, float current_angle, float previous_angle)
 {
-	if (direction == 1 && current_angle < previous_angle)
-	{
-		current_angle += 360;
-	}
-	if (direction == -1 && current_angle > previous_angle)
-	{
-		previous_angle += 360;
-	}
-	return current_angle - previous_angle;
+	if (direction == 0) return 0;
+
+	if (direction == 1 && current_angle < previous_angle) current_angle += 360.0f;
+	if (direction == -1 && current_angle > previous_angle) previous_angle += 360.0f;
+
+	return (current_angle - previous_angle) / 360.0f;
 }
 
 char update_rotor_position(float dt, float output[3])
