@@ -226,16 +226,19 @@ static const uint8_t decelerate_list_length = sizeof(modulation_list_decelerate)
 
 /////////////////////////////////////////  Tick  //////////////////////////////////////
 
+
 void modulate()
 {
 	float _modulation = modulation;
+
 	switch(current_modulation_props->modulation_type)
 	{
 		case MODE_OFF:
 			TIM1->CCR1 = 0;
 			TIM1->CCR2 = 0;
 			TIM1->CCR3 = 0;
-			break;
+			TIM1->BDTR &= ~TIM_BDTR_MOE;
+			return;
 		case MODE_ASYNC_SVPWM:
 			modulation_async_svpwm(dt);
 			break;
@@ -267,7 +270,10 @@ void modulate()
 			TIM1->CCR1 = 0;
 			TIM1->CCR2 = 0;
 			TIM1->CCR3 = 0;
+			TIM1->BDTR &= ~TIM_BDTR_MOE;
+			return;
 	}
+	TIM1->BDTR |= TIM_BDTR_MOE;
 }
 
 inline static void update_accelerate_direction()
@@ -700,38 +706,46 @@ void modulation_dtc(float _modulation, float pulses)
 
 void modulation_wide3(float _modulation)
 {
-	float voltage_angle = rotor_angle + 90;
-	float sector_angle = voltage_angle;
-	int sector;
+	float voltage_angle;
+	float sector_angle;
+	int voltage_vector;
 
 	_modulation = 12;
 
+	// Get voltage angle
+	voltage_angle = rotor_angle + 90 * accelerate_direction;
 	if (voltage_angle >= 360) voltage_angle -= 360;
+	if (voltage_angle < 0) voltage_angle += 360;
+
+	// Get sector_angle;
+	sector_angle = voltage_angle + 30;
 	while(sector_angle >= 60)
 	{
 		sector_angle -= 60;
 	}
 
-	sector = voltage_angle / 60 + 1;
-	if (sector_angle < _modulation) sector = sector - 1;
-	if (sector_angle > 60 - _modulation) sector = sector + 1;
+	voltage_vector = (int)((voltage_angle + 30) / 60.0) % 6 + 1;
 
-	if (sector == 0) sector = 6;
-	if (sector == 7) sector = 1;
+	if (sector_angle < _modulation) voltage_vector = voltage_vector - 1;
+	if (sector_angle > 60 - _modulation) voltage_vector = voltage_vector + 1;
 
-	apply_voltage_vector(sector);
+	if (voltage_vector == 0) voltage_vector = 6;
+	if (voltage_vector == 7) voltage_vector = 1;
+
+	apply_voltage_vector(voltage_vector);
 }
 
 
 void modulation_square()
 {
-	float voltage_angle = rotor_angle + 90;
-	int sector;
+	float voltage_angle = rotor_angle + 90 * accelerate_direction;
+	int voltage_vector;
 
 	if (voltage_angle >= 360) voltage_angle -= 360;
-	sector = voltage_angle / 60 + 1;
+	if (voltage_angle < 0) voltage_angle += 360;
+	voltage_vector = (int)((voltage_angle + 30) / 60.0) % 6 + 1;
 
-	apply_voltage_vector(sector);
+	apply_voltage_vector(voltage_vector);
 }
 
 
