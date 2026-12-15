@@ -30,7 +30,8 @@ int get_rotor_sector()
 	W = (GPIOA->IDR & GPIO_PIN_3) != 0;
 
 	int sum = U + (V << 1) + (W << 2);
-	return sector[sum];
+	if (sum < 1 || sum > 6) return 0;
+	else return sector[sum];
 }
 
 int get_hall_output()

@@ -25,6 +25,7 @@
 #include "current_sensing.h"
 #include "cooling.h"
 #include "controller.h"
+#include "fault.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -116,6 +117,8 @@ int main(void)
   MX_ADC3_Init();
   /* USER CODE BEGIN 2 */
 
+
+  	init_faults();
     initialize_current_sensing();
     cooling_initialize();
     controller_initialize();
