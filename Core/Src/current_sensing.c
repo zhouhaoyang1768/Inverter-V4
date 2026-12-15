@@ -28,6 +28,7 @@ void begin_adc()
 
 char save_adc_result()
 {
+	if (adc_state == FINISHED) return 1;
 	const int timeout = 1000;
 	int i = 0;
 	for (i = 0; i < timeout && (!(ADC1->ISR & ADC_ISR_EOC_Msk) || !(ADC2->ISR & ADC_ISR_EOC_Msk)); ++i);

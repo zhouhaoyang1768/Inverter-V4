@@ -118,8 +118,7 @@ int dtc(double dt, float rotor_angle, int torque_direction, float modulation, fl
 
     double torque;
 
-    float angle;
-    int rotor_sector;
+    float voltage_angle;
     int voltage_vector;
 
 #define logging 1
@@ -128,7 +127,14 @@ int dtc(double dt, float rotor_angle, int torque_direction, float modulation, fl
     static int log_index = 0;
 
 
-    get_current(current);
+    if (!get_current(current))
+    {
+
+        pulse_duration += dt;
+        was_off = 1;
+    	return 0;
+    }
+
     ial = current[0] - cos60 * (current[1] + current[2]);
     ibe = (current[1] - current[2]) * sin60;
 
@@ -147,16 +153,14 @@ int dtc(double dt, float rotor_angle, int torque_direction, float modulation, fl
     	torque_op = 0;
     }
 
-    angle = rotor_angle + 30;
-    if (angle >= 360) angle -= 360;
-    rotor_sector = (int)(angle / 60.0) + 1;
+    voltage_angle = rotor_angle + 90 * torque_direction;
+    if (voltage_angle >= 360) voltage_angle -= 360;
+    if (voltage_angle < 0) voltage_angle += 360;
 
 
     if (torque_op == 1)
     {
-    	voltage_vector = rotor_sector + torque_direction;
-    	if (voltage_vector > 6) voltage_vector -= 6;
-    	if (voltage_vector < 1) voltage_vector += 6;
+    	voltage_vector = (int)((voltage_angle + 30) / 60.0) % 6 + 1;
     }
     else
     {
@@ -184,7 +188,7 @@ int dtc(double dt, float rotor_angle, int torque_direction, float modulation, fl
     }
     was_off = (voltage_vector == 0 || voltage_vector == 7);
 
-    if(logging)
+    if(logging && log_index < log_length)
     {
     	log[log_index][0] = torque;
     	log[log_index][1] = target_torque;
