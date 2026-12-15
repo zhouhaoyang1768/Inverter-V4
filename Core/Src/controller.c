@@ -7,6 +7,7 @@
 #include "angles.h"
 #include "current_sensing.h"
 #include "rotor_position_sensing.h"
+#include "fault.h"
 
 #define _ 0
 
@@ -82,11 +83,13 @@ float previous_rotor_angle;
 struct modulation_properties const *current_modulation_props;
 float target_modulation;
 float modulation;
+float modulation_throttle;
 int accelerate_direction;
 
 // triangle wave for asynchronous mode
 float async_pulses;
 float trig_wave_angle;
+
 
 
 void controller_initialize()
@@ -101,6 +104,7 @@ void controller_initialize()
 	current_modulation_props = &modulation_off;
 	target_modulation = 0.0f;
 	modulation = 0.0f;
+	modulation_throttle = 1.0f;
 	accelerate_direction = 1;
 
 	// Fields related to async modulation
@@ -231,6 +235,15 @@ void modulate()
 {
 	float _modulation = modulation;
 
+	if (fault_flags_p0)
+	{
+		TIM1->CCR1 = 0;
+		TIM1->CCR2 = 0;
+		TIM1->CCR3 = 0;
+		TIM1->BDTR &= ~TIM_BDTR_MOE;
+		return;
+	}
+
 	switch(current_modulation_props->modulation_type)
 	{
 		case MODE_OFF:
@@ -327,6 +340,16 @@ inline static void update_rotor(double dt)
 	log_time += dt;
 	time_between_sectors += dt;
 	detected_rotor_sector = get_rotor_sector();
+
+	if (detected_rotor_sector < 1 || detected_rotor_sector > 6)
+	{
+		record_fault(FAULT_HALL_SENSOR);
+		return;
+	}
+	else
+	{
+		clear_fault(FAULT_HALL_SENSOR);
+	}
 
 	// If the rotor switched from one sector to another sector,
 	// we update the position, speed, and acceleration of the rotor
@@ -466,6 +489,7 @@ inline static void update_target_modulation(double dt)
 	else
 	{
 		target_modulation = get_target_modulation();
+		if (target_modulation > modulation_throttle) target_modulation = modulation_throttle;
 	}
 
 	if (modulation < target_modulation)
@@ -521,20 +545,50 @@ inline static void get_remote_control()
 	}
 }
 
+inline static void detect_faults()
+{
+    double current[3];
+    const double max_continuous_current = 60;
+
+    if (!get_current(current))
+	{
+    	record_fault(FAULT_ADC);
+	}
+    else
+    {
+
+		clear_fault(FAULT_ADC);
+
+    	if (abs_f64(current[0]) > max_continuous_current * 2 ||
+    			abs_f64(current[1]) > max_continuous_current * 2 ||
+				abs_f64(current[2]) > max_continuous_current * 2)
+    	{
+    		record_fault(FAULT_OVERCURRENT);
+    	}
+    	else
+    	{
+    		clear_fault(FAULT_OVERCURRENT);
+    	}
+    }
+}
+
 void update_stats(double _dt)
 {
 	dt = _dt;
+	// Input
 	reset_adc();
 	begin_adc();
 
 	get_remote_control();
 	update_rotor(dt);
 
+	//update
 	update_target_modulation(dt);
 	choose_modulation_mode();
 	update_accelerate_direction();
 
 	save_adc_result();
+	detect_faults();
 }
 
 
@@ -782,9 +836,10 @@ void modulation_square()
 
 ///////////////////////////        Wave/Angle based         /////////////////////////////
 
-float angle_offset = 0;
+float angle_based_pwm_offset = 90;
 
 void modulation_async_svpwm_thi() {
+	float voltage_angle = rotor_angle + 90 * accelerate_direction + angle_based_pwm_offset;
 	float T, S1, S2, S3;
 
 	async_pulses = current_modulation_props->pulses_low;
@@ -807,9 +862,9 @@ void modulation_async_svpwm_thi() {
 
 	T = triangle_wave_2(trig_wave_angle, 360);
 
-	S1 = sine_THI(rotor_angle / 180 * pi);
-	S2 = sine_THI(rotor_angle / 180 * pi + 4.0/3 * pi);
-	S3 = sine_THI(rotor_angle / 180 * pi + 2.0/3 * pi);
+	S1 = sine_THI(voltage_angle / 180 * pi);
+	S2 = sine_THI(voltage_angle / 180 * pi + 4.0/3 * pi);
+	S3 = sine_THI(voltage_angle / 180 * pi + 2.0/3 * pi);
 
 	S1 *= modulation;
 	S2 *= modulation;
@@ -851,7 +906,7 @@ char get_polarity(float angle, const float *alphas, unsigned int len, char flip)
 void modulation_shepwm(float modulation, int pulses){
 	int modulation_index;
 	float alphas[5];
-	float voltage_angle = rotor_angle + angle_offset;
+	float voltage_angle = rotor_angle + 90 * accelerate_direction + angle_based_pwm_offset;
 
 
 	if (modulation > 1.14) modulation = 1.14;
@@ -932,7 +987,7 @@ char CHM_2Alpha_Polarity(int index) {
 void modulation_chmpwm(float modulation, int pulses) {
 	int modulation_index;
 	char flip;
-	float voltage_angle = rotor_angle + angle_offset;
+	float voltage_angle = rotor_angle + 90 * accelerate_direction + angle_based_pwm_offset;
 
 	if (modulation > 1.1) modulation = 1.1;
 	modulation_index = (int)(modulation * 1000);
@@ -968,7 +1023,7 @@ void modulation_chmpwm(float modulation, int pulses) {
 }
 void modulation_chmpwm_1fold(float modulation, int pulses) {
 	int modulation_index;
-	float voltage_angle = rotor_angle + angle_offset;
+	float voltage_angle = rotor_angle + 90 * accelerate_direction + angle_based_pwm_offset;
 
 	if (modulation > 1.1) modulation = 1.1;
 
